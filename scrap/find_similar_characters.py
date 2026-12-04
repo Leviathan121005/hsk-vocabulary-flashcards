@@ -11,9 +11,9 @@ Pipeline model:
     - In `exp`, include flags still append semantic pairs regardless of CV pass
 3) Experimental mode
      - `--method exp` always computes both glyph and ssim scores
-    - Optional semantic booleans for experiment metadata:
-         - `--use-phonetic`
-         - `--use-decomposition`
+     - `--use-phonetic`: metadata only (tags candidates, never adds/removes them)
+     - `--use-decomposition`: a decomposition relation is itself a pass condition,
+       so this flag DOES add candidates (and tags them)
 
 Decomposition matching rule:
 1) character exists in both character_info.json and dictionary.json, AND
@@ -24,8 +24,10 @@ Decomposition matching rule:
           compare the other component with Rule 1 glyph threshold
      - if both characters share the same non-radical component at the same IDS
           component position, compare whole-character glyph similarity with Rule 2 threshold
-    - separate rule: if a character's non-radical component is itself in
-      character_info.json, include that (character, component) pair directly
+    - separate rule ("contains component"): if a character's non-radical component
+      is itself in character_info.json, include that (character, component) pair
+      when the component makes up at least CONTAINS_MIN_STROKE_RATIO of the character's
+      strokes and the pair passes DECOMPOSITION_THRESHOLDS[2]
 
 Phonetic matching rule:
 1) query phonetic == candidate character, OR
@@ -38,7 +40,34 @@ Examples:
     python3 scrap/find_similar_characters.py --method exp --glyph-threshold 0.60 --ssim-threshold 0.95 --use-phonetic --use-decomposition --max-stroke-gap 4
 
 Current:
-    python3 scrap/find_similar_characters.py --method exp --ssim-threshold 0.6 --glyph-threshold 0.961 --use-decomposition --max-stroke-gap 4
+    python3 scrap/find_similar_characters.py --method exp --use-decomposition --max-stroke-gap 4
+    (exp-mode thresholds are the constants below, not CLI flags)
+
+Current settings (exp mode, PingFang SC font)
+---------------------------------------------
+Pre-filter: stroke-count difference <= 4 (--max-stroke-gap).
+
+A pair is kept if ANY rule below passes.
+
+Visual rules (glyph = MobileNetV3 cosine, ssim = SSIM, both 0-1):
+    R1  ssim + glyph >= 1.485                     EXP_SCORE_SUM_MIN
+    R2  glyph >= 0.96  and ssim >= 0.24           EXP_HIGH_GLYPH_MIN / EXP_HIGH_GLYPH_SSIM_MIN
+        (same shape, strokes shifted: 主/玉, 未/术)
+    R3  glyph >= 0.955 and ssim >= 0.485          EXP_MID_GLYPH_MIN / EXP_MID_GLYPH_SSIM_MIN
+
+Decomposition rules (IDS from dictionary.json; on with --use-decomposition):
+    D0  decomposition length >= 4: same length, differs in exactly one symbol (no score)
+    D1  same radical in the same position; other components glyph >= 0.94
+                                                  DECOMPOSITION_THRESHOLDS[0]
+    D2  same non-radical component in the same position; whole-character glyph >= 0.91
+                                                  DECOMPOSITION_THRESHOLDS[1]
+    D3  "contains component": a character's non-radical component is itself an HSK
+        character (妈->马), glyph >= 0.0 and strokes(component)/strokes(character) >= 0.5
+                                                  DECOMPOSITION_THRESHOLDS[2] / CONTAINS_MIN_STROKE_RATIO
+
+Outputs: public/character_info.json (slim: character + pinyins per similar character)
+and scrap/character_info_full.json (all scores and rule tags, for checking).
+Result with these settings: 6726 directed links (3363 pairs).
 """
 
 from __future__ import annotations
@@ -64,11 +93,33 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CHARACTER_INFO_PATH = REPO_ROOT / "public" / "character_info.json"
 DEFAULT_DICTIONARY_PATH = REPO_ROOT / "scrap" / "dictionary.json"
 DEFAULT_SSIM_CACHE = REPO_ROOT / "scrap" / "ssim_cache.npz"
+# Full output (all scores / rule tags) for local checking; public/ gets a slim copy.
+DEFAULT_FULL_OUTPUT_PATH = REPO_ROOT / "scrap" / "character_info_full.json"
+# The only fields the app reads from a similar-character entry.
+SLIM_ENTRY_FIELDS = ("character", "pinyins")
 
+# (font file, face index inside a .ttc collection). Face 0 of PingFang.ttc is
+# PingFang HK (Hong Kong forms, missing e.g. 敌杂稳虑远迟); face 2 is PingFang SC,
+# the mainland simplified forms that HSK learners actually see.
 DEFAULT_FONT_CANDIDATES = (
-    Path("/System/Library/Fonts/PingFang.ttc"),
-    Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+    (Path("/System/Library/Fonts/PingFang.ttc"), 2),        # PingFang SC Regular
+    (Path("/System/Library/Fonts/STHeiti Medium.ttc"), 1),  # Heiti SC Medium
 )
+
+
+@dataclass(frozen=True)
+class FontSpec:
+    path: Path
+    index: int = 0
+
+    def load(self, size: int) -> ImageFont.FreeTypeFont:
+        return ImageFont.truetype(str(self.path), size=size, index=self.index)
+
+    def __str__(self) -> str:
+        # Also used as the SSIM cache key, so a face change invalidates the cache.
+        return f"{self.path}#{self.index}"
+
+
 CANVAS_SIZE = 64
 # Quick in-file defaults.
 glyph_method = "cosine"
@@ -153,12 +204,29 @@ def build_radical_map(records: dict[str, dict[str, Any]], characters: list[str])
         out[character] = radical.strip() if isinstance(radical, str) else ""
     return out
 
-# Thresholds used by the 3 decomposition length==3 subrules.
+# Thresholds for the 3 decomposition length==3 subrules (D1, D2, D3 in the module docstring).
 DECOMPOSITION_THRESHOLDS = [
-    0.95,   # [0] shared radical position -> compare the other components
-    0.915,  # [1] shared non-radical position -> compare whole-character glyphs
+    0.94,   # [0] shared radical position -> compare the other components
+    0.91,   # [1] shared non-radical position -> compare whole-character glyphs
     0.0,    # [2] direct (character, non-radical-component) pairing
 ]
+CONTAINS_RELATION = "contains_component"
+# "Contains component" pairs need the component to be a big part of the character:
+# strokes(component) / strokes(character) >= this. 妈(6)->马(3) = 0.50 kept; 天(4)->一(1) = 0.25 dropped.
+CONTAINS_MIN_STROKE_RATIO = 0.5
+
+# Exp-mode visual rules (R1-R3 in the module docstring). A pair passes if any one holds;
+# decomposition relations still pass on their own. These replace the old HK-font rules
+# "ssim>=0.60 & glyph>=0.90", "ssim>=0.55 & glyph>=0.95" and "glyph>=0.961", so
+# --ssim-threshold / --glyph-threshold are no longer used in exp mode.
+# R1: ssim + glyph >= EXP_SCORE_SUM_MIN.
+EXP_SCORE_SUM_MIN = 1.485
+# R2: same overall shape but strokes shifted (low SSIM), e.g. 主/玉, 未/术.
+EXP_HIGH_GLYPH_MIN = 0.96
+EXP_HIGH_GLYPH_SSIM_MIN = 0.24
+# R3: very similar glyph with decent SSIM.
+EXP_MID_GLYPH_MIN = 0.955
+EXP_MID_GLYPH_SSIM_MIN = 0.485
 decomposition_placeholder_components = {"？", "?"}
 
 
@@ -185,6 +253,7 @@ class RunConfig:
     # Glyph rendering/embedding settings.
     glyph_metric: str
     glyph_font: Optional[str]
+    glyph_font_index: Optional[int]
     glyph_device: str
 
     # SSIM cache settings.
@@ -220,6 +289,7 @@ class DecompositionLookup:
     radical_map: dict[str, str]
     character_set: set[str]
     glyph_lookup: GlyphLookup
+    stroke_counts: dict[str, int]
 
 
 def non_radical_component_for_len3(left_component: str, right_component: str, radical: str) -> Optional[str]:
@@ -291,6 +361,7 @@ def match_direct_component_pair(
     glyph_index_by_symbol: dict[str, int],
     glyph_similarities_by_symbol: torch.Tensor,
     glyph_threshold: float,
+    stroke_counts: dict[str, int],
 ) -> tuple[bool, Optional[float], bool]:
     query_non_radical_component = non_radical_component_for_len3(
         left_component=left_component,
@@ -305,6 +376,12 @@ def match_direct_component_pair(
     if query_non_radical_component not in character_set:
         return False, None, False
     if candidate != query_non_radical_component:
+        return False, None, False
+    query_strokes = stroke_counts.get(query)
+    component_strokes = stroke_counts.get(query_non_radical_component)
+    if not query_strokes or not component_strokes:
+        return False, None, False
+    if component_strokes / query_strokes < CONTAINS_MIN_STROKE_RATIO:
         return False, None, False
 
     pair_score = glyph_similarity_for_symbols(
@@ -367,6 +444,7 @@ def decomposition_match_details(
         glyph_index_by_symbol=decomposition_lookup.glyph_lookup.index_by_symbol,
         glyph_similarities_by_symbol=decomposition_lookup.glyph_lookup.similarities_by_symbol,
         glyph_threshold=direct_component_pair_threshold,
+        stroke_counts=decomposition_lookup.stroke_counts,
     )
     if is_direct_pair:
         return True, direct_pair_score, "length_3_direct_component_pair", component_in_character_info
@@ -441,17 +519,24 @@ def phonetic_match_details(query: str, candidate: str, phonetic_map: dict[str, s
     return is_match, query_phonetic_is_candidate, candidate_phonetic_is_query, shared_phonetic
 
 
-def resolve_font_path(requested_path: Optional[str]) -> Path:
+def resolve_font_path(requested_path: Optional[str], requested_index: Optional[int] = None) -> FontSpec:
     if requested_path:
         path = Path(requested_path).expanduser()
         if path.is_file():
-            return path
+            return FontSpec(path, requested_index or 0)
         raise FileNotFoundError(f"Font not found: {path}")
 
-    for path in DEFAULT_FONT_CANDIDATES:
+    for path, index in DEFAULT_FONT_CANDIDATES:
         if path.is_file():
-            return path
+            return FontSpec(path, index if requested_index is None else requested_index)
     raise FileNotFoundError("No supported Chinese font was found. Pass one with --glyph-font.")
+
+
+def renders_blank(symbol: str, font_path: FontSpec) -> bool:
+    """True when the font has no glyph for symbol (it would render as an empty image)."""
+    import numpy as np
+
+    return not (np.asarray(render_character(symbol, font_path)) < 128).any()
 
 
 def resolve_torch_device(device_name: str) -> torch.device:
@@ -464,10 +549,10 @@ def resolve_torch_device(device_name: str) -> torch.device:
     return torch.device("cpu")
 
 
-def render_character(character: str, font_path: Path) -> Image.Image:
+def render_character(character: str, font_path: FontSpec) -> Image.Image:
     canvas = Image.new("L", (CANVAS_SIZE, CANVAS_SIZE), color=255)
     draw = ImageDraw.Draw(canvas)
-    font = ImageFont.truetype(str(font_path), size=56)
+    font = font_path.load(56)
     left, top, right, bottom = draw.textbbox((0, 0), character, font=font)
     width = right - left
     height = bottom - top
@@ -475,12 +560,12 @@ def render_character(character: str, font_path: Path) -> Image.Image:
     return canvas
 
 
-def render_character_array(character: str, font_path: Path, size: int = CANVAS_SIZE) -> Any:
+def render_character_array(character: str, font_path: FontSpec, size: int = CANVAS_SIZE) -> Any:
     import numpy as np
 
     canvas = Image.new("L", (size, size), color=255)
     draw = ImageDraw.Draw(canvas)
-    font = ImageFont.truetype(str(font_path), int(size * 0.85))
+    font = font_path.load(int(size * 0.85))
     left, top, right, bottom = draw.textbbox((0, 0), character, font=font)
     width = right - left
     height = bottom - top
@@ -499,7 +584,7 @@ def ssim_score(image_one: Any, image_two: Any) -> float:
     return float(1.0 - 2.0 * diff)
 
 
-def load_ssim_cache(cache_path: Path, characters: list[str], font_path: Path, ssim_size: int) -> Optional[tuple[Any, dict[str, int]]]:
+def load_ssim_cache(cache_path: Path, characters: list[str], font_path: FontSpec, ssim_size: int) -> Optional[tuple[Any, dict[str, int]]]:
     import numpy as np
 
     if not cache_path.exists():
@@ -532,7 +617,7 @@ def load_ssim_cache(cache_path: Path, characters: list[str], font_path: Path, ss
     return cached_scores, index_by_character
 
 
-def build_and_save_ssim_cache(cache_path: Path, characters: list[str], font_path: Path, ssim_size: int) -> tuple[Any, dict[str, int]]:
+def build_and_save_ssim_cache(cache_path: Path, characters: list[str], font_path: FontSpec, ssim_size: int) -> tuple[Any, dict[str, int]]:
     import numpy as np
 
     total = len(characters)
@@ -572,7 +657,7 @@ def load_or_build_ssim_cache(
     cache_path: Path,
     refresh: bool,
     characters: list[str],
-    font_path: Path,
+    font_path: FontSpec,
     ssim_size: int,
 ) -> tuple[Any, dict[str, int]]:
     if not refresh:
@@ -588,7 +673,7 @@ def load_or_build_ssim_cache(
     return matrix, index_by_character
 
 
-def build_embeddings(characters: list[str], font_path: Path, device: torch.device) -> torch.Tensor:
+def build_embeddings(characters: list[str], font_path: FontSpec, device: torch.device) -> torch.Tensor:
     weights = MobileNet_V3_Small_Weights.DEFAULT
     preprocess = weights.transforms()
     model = mobilenet_v3_small(weights=weights).features.to(device).eval()
@@ -786,13 +871,10 @@ def rank_exp(
                 decomposition_lookup,
             )
 
-        effective_glyph_threshold = 0.90 if glyph_threshold is None else glyph_threshold
-        effective_ssim_threshold = 0.60 if ssim_threshold is None else ssim_threshold
-
         pass_condition = (
-            (ssim_score_value >= effective_ssim_threshold and glyph_score >= 0.9)
-            or (ssim_score_value >= 0.55 and glyph_score >= 0.95)
-            or (glyph_score >= effective_glyph_threshold)
+            (ssim_score_value + glyph_score >= EXP_SCORE_SUM_MIN)
+            or (glyph_score >= EXP_HIGH_GLYPH_MIN and ssim_score_value >= EXP_HIGH_GLYPH_SSIM_MIN)
+            or (glyph_score >= EXP_MID_GLYPH_MIN and ssim_score_value >= EXP_MID_GLYPH_SSIM_MIN)
             or decomposition_relation
         )
 
@@ -830,6 +912,7 @@ def rank_exp(
                 entry["decomposition_glyph_score"] = round(decomposition_score, 4)
             if component_in_character_info:
                 entry["decomposition_component_in_character_info"] = True
+                entry["relation"] = CONTAINS_RELATION
         output.append(entry)
 
     return output
@@ -899,6 +982,7 @@ def append_decomposition_entries(
             entry["decomposition_glyph_score"] = round(decomposition_score, 4)
         if component_in_character_info:
             entry["decomposition_component_in_character_info"] = True
+            entry["relation"] = CONTAINS_RELATION
         extras.append(entry)
 
     extras.sort(key=lambda item: item["character"])
@@ -909,12 +993,13 @@ def apply_symmetric_direct_component_pairs(
     character_info: dict[str, dict[str, Any]],
     decomposition_lookup: DecompositionLookup,
     direct_component_pair_threshold: float = DECOMPOSITION_THRESHOLDS[2],
+    only_characters: Optional[set[str]] = None,
 ) -> int:
     added_directed_edges = 0
     decomposition_map = decomposition_lookup.decomposition_map
     radical_map = decomposition_lookup.radical_map
 
-    for query in decomposition_lookup.character_set:
+    for query in sorted(decomposition_lookup.character_set):
         query_decomp = decomposition_map.get(query)
         query_len3 = parse_len3_decomposition(query_decomp or "")
         if query_len3 is None:
@@ -941,11 +1026,14 @@ def apply_symmetric_direct_component_pairs(
             glyph_index_by_symbol=decomposition_lookup.glyph_lookup.index_by_symbol,
             glyph_similarities_by_symbol=decomposition_lookup.glyph_lookup.similarities_by_symbol,
             glyph_threshold=direct_component_pair_threshold,
-        )
+            stroke_counts=decomposition_lookup.stroke_counts,
+            )
         if not is_match:
             continue
 
         for source, target in ((query, candidate), (candidate, query)):
+            if only_characters is not None and source not in only_characters:
+                continue
             source_info = character_info.get(source)
             target_info = character_info.get(target)
             if not isinstance(source_info, dict) or not isinstance(target_info, dict):
@@ -965,6 +1053,7 @@ def apply_symmetric_direct_component_pairs(
                 "pinyins": pinyins_for(target_info),
                 "method": decomposition_method,
                 "decomposition_component_in_character_info": True,
+                "relation": CONTAINS_RELATION,
             }
             if pair_score is not None:
                 new_entry["decomposition_glyph_score"] = round(pair_score, 4)
@@ -973,51 +1062,6 @@ def apply_symmetric_direct_component_pairs(
             added_directed_edges += 1
 
     return added_directed_edges
-
-
-def normalize_group_method_shape(similar_visual_chars: Any) -> None:
-    if not isinstance(similar_visual_chars, list):
-        return
-
-    for group in similar_visual_chars:
-        if not isinstance(group, dict):
-            continue
-        if group.get("method") != "phonetic":
-            continue
-
-        candidates = group.get("characters")
-        if not isinstance(candidates, list):
-            continue
-
-        has_phonetic_candidate = any(
-            isinstance(candidate, dict) and candidate.get("method") == "phonetic"
-            for candidate in candidates
-        )
-        if has_phonetic_candidate:
-            group.pop("method", None)
-
-
-def remove_self_candidates(similar_visual_chars: Any, query: str) -> None:
-    if not isinstance(similar_visual_chars, list):
-        return
-
-    for group in similar_visual_chars:
-        if not isinstance(group, dict):
-            continue
-
-        candidates = group.get("characters")
-        if not isinstance(candidates, list):
-            continue
-
-        filtered = []
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                filtered.append(candidate)
-                continue
-            if candidate.get("character") == query:
-                continue
-            filtered.append(candidate)
-        group["characters"] = filtered
 
 
 def update_character_info(
@@ -1051,14 +1095,26 @@ def update_character_info(
     need_glyph = config.method in ("glyph", "exp") or need_decomposition_glyph
     need_ssim = config.method in ("ssim", "exp")
 
-    font_path = resolve_font_path(config.glyph_font)
+    font_path = resolve_font_path(config.glyph_font, config.glyph_font_index)
+    log(f"Font: {font_path} ({' '.join(font_path.load(56).getname())})")
+    blank_characters = [character for character in characters if renders_blank(character, font_path)]
+    if blank_characters:
+        raise ValueError(
+            f"Font {font_path} has no glyph for {''.join(blank_characters)}; "
+            "pick another font/face with --glyph-font / --glyph-font-index."
+        )
 
     if need_glyph:
         # Glyph lookup can include decomposition-only symbols, not just characters.
         device = resolve_torch_device(config.glyph_device)
         glyph_symbols = set(characters)
         if need_decomposition_glyph:
-            glyph_symbols.update(collect_len3_decomposition_components(decomposition_map))
+            components = collect_len3_decomposition_components(decomposition_map) - set(characters)
+            blank_components = {component for component in components if renders_blank(component, font_path)}
+            if blank_components:
+                # No glyph -> no score: rules that need these components are skipped.
+                log(f"Glyph setup: skipping {len(blank_components)} components the font cannot draw: {''.join(sorted(blank_components))}")
+            glyph_symbols.update(components - blank_components)
         ordered_glyph_symbols = sorted(glyph_symbols)
 
         log(f"Glyph setup: building embeddings for {len(ordered_glyph_symbols)} symbols on {device.type}")
@@ -1079,6 +1135,7 @@ def update_character_info(
             radical_map=radical_map,
             character_set=character_set,
             glyph_lookup=glyph_lookup,
+            stroke_counts=stroke_counts,
         )
 
     ssim_lookup: Optional[SsimLookup] = None
@@ -1106,9 +1163,6 @@ def update_character_info(
         info = character_info.get(query)
         if not isinstance(info, dict):
             continue
-
-        normalize_group_method_shape(info.get("similar_visual_chars"))
-        remove_self_candidates(info.get("similar_visual_chars"), query)
 
         if config.method == "glyph":
             assert glyph_lookup is not None
@@ -1181,11 +1235,57 @@ def update_character_info(
             character_info=character_info,
             decomposition_lookup=decomposition_lookup,
             direct_component_pair_threshold=DECOMPOSITION_THRESHOLDS[2],
+            only_characters=set(targets),
         )
         if added_symmetric > 0:
             total_directed_matches += added_symmetric
 
     return updated, total_directed_matches
+
+
+def restore_full_similar_lists(character_info: dict[str, dict[str, Any]], full_path: Path) -> None:
+    """Start from the detailed similar-character lists (the deployed file only has slim ones).
+
+    Only matters for --character runs: a full run regenerates every list anyway.
+    """
+    if not full_path.exists():
+        return
+    try:
+        full = json.loads(full_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        log(f"WARNING: could not read {full_path}; starting from {DEFAULT_CHARACTER_INFO_PATH.name} lists")
+        return
+    for character, info in character_info.items():
+        full_info = full.get(character)
+        if isinstance(info, dict) and isinstance(full_info, dict) and "similar_visual_chars" in full_info:
+            info["similar_visual_chars"] = full_info["similar_visual_chars"]
+
+
+def slim_character_info(character_info: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Copy of character_info whose similar-character entries keep only SLIM_ENTRY_FIELDS."""
+    slim: dict[str, dict[str, Any]] = {}
+    for character, info in character_info.items():
+        if not isinstance(info, dict):
+            slim[character] = info
+            continue
+        out = dict(info)
+        groups = info.get("similar_visual_chars")
+        if isinstance(groups, list):
+            out["similar_visual_chars"] = [
+                {
+                    **{key: value for key, value in group.items() if key != "characters"},
+                    "characters": [
+                        {field: entry[field] for field in SLIM_ENTRY_FIELDS if field in entry}
+                        for entry in group.get("characters", [])
+                        if isinstance(entry, dict)
+                    ],
+                }
+                if isinstance(group, dict)
+                else group
+                for group in groups
+            ]
+        slim[character] = out
+    return slim
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1207,7 +1307,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Append extra decomposition-only matches (length>=4 single-diff, length-3 hybrid glyph rules).",
     )
 
-    parser.add_argument("--character-info", type=Path, default=DEFAULT_CHARACTER_INFO_PATH, help="Path to character_info.json.")
+    parser.add_argument(
+        "--character-info",
+        type=Path,
+        default=DEFAULT_CHARACTER_INFO_PATH,
+        help="Deployed character_info.json: read as input, written back slim (similar chars keep only character + pinyins).",
+    )
+    parser.add_argument(
+        "--full-output",
+        type=Path,
+        default=DEFAULT_FULL_OUTPUT_PATH,
+        help="Full character_info.json with all similarity scores, for local checking (default: scrap/character_info_full.json).",
+    )
     parser.add_argument("--dictionary", type=Path, default=DEFAULT_DICTIONARY_PATH, help="Path to dictionary.json.")
 
     parser.add_argument(
@@ -1217,13 +1328,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Glyph metric (used by glyph/exp).",
     )
     parser.add_argument("--glyph-font", help="Font path for glyph rendering.")
+    parser.add_argument(
+        "--glyph-font-index",
+        type=int,
+        help="Face index inside a .ttc font collection (default: PingFang SC = 2 for the built-in font, else 0).",
+    )
     parser.add_argument("--glyph-device", choices=("auto", "cpu", "mps"), default="auto", help="Torch device for glyph embedding.")
     parser.add_argument("--ssim-size", type=int, default=64, help="Rendered glyph image size for SSIM (default: 64).")
     parser.add_argument("--ssim-cache", type=Path, default=DEFAULT_SSIM_CACHE, help="Cache file for pairwise SSIM score matrix.")
     parser.add_argument("--refresh-ssim-cache", action="store_true", help="Rebuild SSIM score cache even if one already exists.")
 
-    parser.add_argument("--glyph-threshold", type=float, help="Exp mode: glyph threshold (0-1).")
-    parser.add_argument("--ssim-threshold", type=float, help="Exp mode: SSIM threshold (0-1).")
+    parser.add_argument("--glyph-threshold", type=float, help="Unused (exp mode uses EXP_* constants).")
+    parser.add_argument("--ssim-threshold", type=float, help="Unused (exp mode uses EXP_* constants).")
 
     parser.add_argument(
         "--include-phonetic",
@@ -1280,6 +1396,7 @@ def main() -> int:
 
     try:
         character_info = json.loads(args.character_info.read_text(encoding="utf-8"))
+        restore_full_similar_lists(character_info, args.full_output)
         dictionary_records = load_dictionary_records(args.dictionary)
     except (OSError, json.JSONDecodeError, ValueError) as error:
         log(f"ERROR: {error}")
@@ -1311,6 +1428,7 @@ def main() -> int:
 
             glyph_metric=args.glyph_metric,
             glyph_font=args.glyph_font,
+            glyph_font_index=args.glyph_font_index,
             glyph_device=args.glyph_device,
 
             ssim_size=args.ssim_size,
@@ -1328,7 +1446,12 @@ def main() -> int:
         return 1
 
     if not args.dry_run:
-        args.character_info.write_text(json.dumps(character_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        args.full_output.write_text(json.dumps(character_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        args.character_info.write_text(
+            json.dumps(slim_character_info(character_info), ensure_ascii=False, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        log(f"Wrote full output to {args.full_output} and slim output to {args.character_info}")
 
     action = "Would update" if args.dry_run else "Updated"
     log(f"{action} {updated} entries, {total_directed_matches} directed matches.")
