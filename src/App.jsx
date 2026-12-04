@@ -363,7 +363,7 @@ function normalizeHanziKey(text) {
 }
 
 export default function App() {
-  const { speak, stop, isSpeaking, speakingText } = useSpeech();
+  const { speak, stop, isSpeaking, speakingText, speechUnavailable, dismissSpeechUnavailable } = useSpeech();
   const [selectedSet, setSelectedSet] = useLocalStorage("flashcards.v1.selectedSet", "hsk5");
   const [sessionSizeInput, setSessionSizeInput] = useLocalStorage("flashcards.v1.sessionSize", 10);
   const [reviewPool, setReviewPool] = useLocalStorage("flashcards.v1.reviewPool", "not_mastered");
@@ -1508,6 +1508,24 @@ export default function App() {
           sentenceExamplesError={sentenceExamplesLoadError}
         />
       </div>
+      {speechUnavailable ? (
+        <div
+          role="status"
+          className="fixed inset-x-4 bottom-4 z-50 mx-auto flex max-w-xl items-start gap-3 rounded-md border border-slate-300 bg-white px-4 py-3 text-sm text-slate-700 shadow-lg"
+        >
+          <p className="flex-1">
+            No Chinese voice found in this browser. On Windows: Settings → Time &amp; language → Speech → add
+            Chinese (Simplified), or open the app in Microsoft Edge.
+          </p>
+          <button
+            type="button"
+            onClick={dismissSpeechUnavailable}
+            className="shrink-0 text-slate-500 underline-offset-2 hover:text-slate-900 hover:underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
     </main>
   );
 }
